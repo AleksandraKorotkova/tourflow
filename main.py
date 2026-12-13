@@ -30,6 +30,7 @@ import analysis
 import forecasting
 import processing
 import visualization
+import diagnostics
 
 BASE_DIR = Path(__file__).resolve().parent
 log = logging.getLogger("tourflow")
@@ -95,6 +96,7 @@ def step_analyze(config: dict, csv_path: Path, out_dir: Path,
     fsettings = forecasting.ForecastSettings.from_dict(settings.get("forecast"))
     if horizon:
         fsettings.horizon = horizon
+    fsettings.__post_init__()
 
     # 1. обработка
     raw_frame = processing.load_mart(csv_path)
@@ -124,12 +126,17 @@ def step_analyze(config: dict, csv_path: Path, out_dir: Path,
     # 3. прогнозирование
     result = forecasting.run_forecasting(frame, series, fsettings)
     best_forecast = result.forecasts[result.best]
+    diagnostic = diagnostics.diagnose(frame, series, result.best, fsettings)
 
     # 4. выводы
     horizon_label = f"{fsettings.horizon} мес."
     conclusions = analysis.make_conclusions(
         series, season, anomalies, correlations, result.metrics,
         best_forecast, result.best, horizon_label)
+    conclusions.append(diagnostics.describe(diagnostic[3]))
+    if result.validation["excluded_origins"]:
+        conclusions.append(f"Из сравнения исключено окон: {result.validation['excluded_origins']}. "
+                           "Метрики всех моделей рассчитаны на общих успешных окнах.")
 
     # 5. сохранение результатов
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -186,6 +193,11 @@ def step_analyze(config: dict, csv_path: Path, out_dir: Path,
     )
 
     import json
+    diagnostic_chart = diagnostics.save_diagnostics(out_dir, diagnostic)
+    (out_dir / "validation.json").write_text(
+        json.dumps(result.validation, ensure_ascii=False, indent=2), encoding="utf-8")
+    feature_table = forecasting.build_exog(frame, series.index, series.index[-1], fsettings)
+    feature_table.rename_axis("period").to_csv(out_dir / "model_features.csv", encoding="utf-8-sig")
     (out_dir / "quality.json").write_text(
         json.dumps(quality, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -200,6 +212,7 @@ def step_analyze(config: dict, csv_path: Path, out_dir: Path,
         out_dir / "figures", series, season, anomalies,
         lags if lags is not None else analysis.pd.DataFrame(),
         result, fsettings.interval_level, label)
+    figures["best_model_diagnostics"] = diagnostic_chart
 
     # 6. сводка в консоль
     print("\nТочность моделей (скользящая проверка):")

@@ -52,9 +52,16 @@ class ForecastSettings:
     initial_train: int = 30           # длина первого обучающего окна
     interval_level: float = 0.90      # уровень доверительного интервала
     fx_lag: int = 7                   # сдвиг курса, месяцев
+    fx_window: int = 3                # trailing mean, не центрированное окно
     calendar_factors: tuple = ("nonworking_dev",)
     fx_factors: tuple = ("fx_usd_yoy",)
     weather_factors: tuple = ("sochi_rainy_days_anom", "anapa_sunshine_h_anom")
+
+    def __post_init__(self):
+        if self.horizon < 1 or self.initial_train < 24:
+            raise ValueError("Горизонт должен быть положительным, обучение — не менее 24 месяцев.")
+        if self.fx_lag < 0 or self.fx_window < 1 or not 0 < self.interval_level < 1:
+            raise ValueError("Проверьте fx_lag, fx_window и interval_level.")
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "ForecastSettings":
@@ -105,6 +112,15 @@ def build_exog(frame: pd.DataFrame, periods: pd.PeriodIndex, origin: pd.Period,
             values = frame[name].reindex(source).to_numpy(dtype=float)
             values = np.where(np.asarray(source <= origin), values, np.nan)
             exog[f"{name}_lag{settings.fx_lag}"] = np.nan_to_num(values, nan=0.0)
+            # Строго календарное окно: пропущенный месяц не сжимает историю.
+            history = frame[name].sort_index().reindex(pd.period_range(
+                frame.index.min(), frame.index.max(), freq="M"))
+            smooth = history.rolling(settings.fx_window,
+                                     min_periods=settings.fx_window).mean()
+            window_values = smooth.reindex(source).to_numpy(dtype=float)
+            window_values = np.where(np.asarray(source <= origin), window_values, np.nan)
+            exog[f"{name}_mean{settings.fx_window}_lag{settings.fx_lag}"] = np.nan_to_num(
+                window_values, nan=0.0)
 
     for name in settings.weather_factors:
         if name in frame.columns:
@@ -193,6 +209,12 @@ def sarimax(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame,
     первого порядка описывает остаточную инерцию, внешние факторы входят как
     экзогенные переменные.
     """
+    fitted, exog_future = fit_sarimax(y, X_train, X_future)
+    return np.exp(np.asarray(fitted.forecast(steps=horizon, exog=exog_future), dtype=float))
+
+
+def fit_sarimax(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame):
+    """Одна спецификация для прогноза и диагностики, без расхождения моделей."""
     if not HAS_STATSMODELS:
         raise ModelUnavailable("не установлена библиотека statsmodels")
     exog_train, exog_future = _standardise(X_train, X_future)
@@ -203,8 +225,13 @@ def sarimax(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame,
             order=(1, 0, 0), seasonal_order=(0, 1, 0, SEASON),
             enforce_stationarity=False, enforce_invertibility=False,
         ).fit(disp=False, maxiter=200)
-        forecast = fitted.forecast(steps=horizon, exog=exog_future)
-    return np.exp(np.asarray(forecast, dtype=float))
+        if not fitted.mle_retvals.get("converged", False):
+            # Фиксированный повтор оптимизации, не подбор модели по тестовой ошибке.
+            retry = fitted.model.fit(start_params=fitted.params, method="powell",
+                                     disp=False, maxiter=400)
+            if retry.mle_retvals.get("converged", False) and np.isfinite(retry.llf):
+                fitted = retry
+    return fitted, exog_future
 
 
 def holt_winters(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame,
@@ -212,6 +239,11 @@ def holt_winters(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame,
     """Экспоненциальное сглаживание Хольта — Винтерса на логарифме показателя:
     уровень, затухающий тренд и аддитивная сезонность обновляются с каждым
     наблюдением; свежие данные весят больше старых."""
+    fitted = fit_holt_winters(y)
+    return np.exp(np.asarray(fitted.forecast(horizon), dtype=float))
+
+
+def fit_holt_winters(y: pd.Series):
     if not HAS_STATSMODELS:
         raise ModelUnavailable("не установлена библиотека statsmodels")
     with warnings.catch_warnings():
@@ -221,8 +253,7 @@ def holt_winters(y: pd.Series, X_train: pd.DataFrame, X_future: pd.DataFrame,
             seasonal="add", seasonal_periods=SEASON,
             initialization_method="estimated",
         ).fit()
-        forecast = fitted.forecast(horizon)
-    return np.exp(np.asarray(forecast, dtype=float))
+    return fitted
 
 
 MODELS: dict[str, Callable] = {
@@ -262,7 +293,10 @@ def rolling_backtest(frame: pd.DataFrame, series: pd.Series,
         X_test = build_exog(frame, test.index, origin, settings)
         for name, fn in models.items():
             try:
-                predicted = fn(train, X_train, X_test, settings.horizon)
+                predicted = np.asarray(fn(train, X_train, X_test, settings.horizon), dtype=float)
+                if (predicted.shape != (settings.horizon,)
+                        or not np.isfinite(predicted).all() or (predicted <= 0).any()):
+                    raise ValueError("Некорректный массив прогноза")
             except Exception as exc:  # noqa: BLE001 — устойчивость проверки
                 log.warning("%s: окно до %s пропущено: %s", name, origin, exc)
                 continue
@@ -270,7 +304,7 @@ def rolling_backtest(frame: pd.DataFrame, series: pd.Series,
                 rows.append({"model": name, "origin": origin, "period": period,
                              "h": step, "actual": float(actual),
                              "forecast": float(predicted[step - 1])})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["model", "origin", "period", "h", "actual", "forecast"])
 
 
 def compute_metrics(backtest: pd.DataFrame) -> pd.DataFrame:
@@ -319,7 +353,7 @@ def error_scale(backtest: pd.DataFrame, model: str, horizon: int) -> pd.Series:
 def final_forecast(frame: pd.DataFrame, series: pd.Series, model: str,
                    settings: ForecastSettings, backtest: pd.DataFrame
                    ) -> pd.DataFrame:
-    """Прогноз на `horizon` месяцев после конца ряда с доверительным интервалом.
+    """Прогноз на `horizon` месяцев после конца ряда с прогнозным интервалом.
 
     Интервал строится по фактической ошибке модели при скользящей проверке:
     forecast · exp(± z · σ_h), где σ_h — масштаб ошибки для шага h, а z —
@@ -352,12 +386,15 @@ class ForecastResult:
     forecasts: dict[str, pd.DataFrame] = field(default_factory=dict)
     effects: pd.DataFrame = field(default_factory=pd.DataFrame)
     skipped: list[str] = field(default_factory=list)
+    validation: dict = field(default_factory=dict)
 
 
 def run_forecasting(frame: pd.DataFrame, series: pd.Series,
                     settings: ForecastSettings) -> ForecastResult:
     """Полный цикл: проверка моделей, выбор лучшей, итоговые прогнозы."""
     models = available_models()
+    if len(models) < 3:
+        raise ModelUnavailable("Для сравнения не менее трёх моделей установите statsmodels: python -m pip install -r requirements.txt")
     skipped = [name for name in MODELS if name not in models]
     for name in skipped:
         log.warning("Модель «%s» пропущена: не установлена statsmodels "
@@ -367,6 +404,20 @@ def run_forecasting(frame: pd.DataFrame, series: pd.Series,
     if backtest.empty:
         raise RuntimeError("Скользящая проверка не дала результатов: "
                            "ряд слишком короткий для заданных параметров")
+    expected_origins = len(series) - settings.horizon - settings.initial_train + 1
+    # Все модели оцениваются на одинаковых прогнозных началах, даже при сбое.
+    counts = backtest.groupby(["origin", "model"]).size().unstack(fill_value=0)
+    counts = counts.reindex(columns=list(models), fill_value=0)
+    common = counts.index[(counts == settings.horizon).all(axis=1)]
+    if len(common) == 0:
+        raise RuntimeError("Нет общих успешных окон для сравнения всех моделей.")
+    validation = {"expected_origins": expected_origins, "common_origins": len(common),
+                  "excluded_origins": expected_origins - len(common),
+                  "pairs_per_model": len(common) * settings.horizon}
+    if validation["excluded_origins"]:
+        log.warning("Из сравнения исключено окон: %s. Сравнение только на общих окнах.",
+                    validation["excluded_origins"])
+    backtest = backtest[backtest["origin"].isin(common)].copy()
     metrics = compute_metrics(backtest)
     chosen = best_model(metrics)
 
@@ -375,7 +426,7 @@ def run_forecasting(frame: pd.DataFrame, series: pd.Series,
     origin = series.index[-1]
     effects = regression_effects(series, build_exog(frame, series.index, origin, settings))
     return ForecastResult(backtest, metrics, metrics_by_horizon(backtest),
-                          chosen, forecasts, effects, skipped)
+                          chosen, forecasts, effects, skipped, validation)
 
 
 def check_interval_coverage(

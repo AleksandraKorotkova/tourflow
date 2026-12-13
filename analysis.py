@@ -188,6 +188,17 @@ def make_conclusions(series: pd.Series, model: dict, anomalies: pd.DataFrame,
     lines: list[str] = []
 
     low, high = series.idxmin(), series.idxmax()
+    last_period = series.index[-1]
+    last_value = float(series.iloc[-1])
+    for previous, name in ((last_period - 1, "предыдущего месяца"),
+                           (last_period - 12, "того же месяца прошлого года")):
+        if previous in series.index:
+            old = float(series.loc[previous])
+            change = last_value - old
+            direction = "вырос" if change > 0 else "снизился" if change < 0 else "не изменился"
+            lines.append(f"Последний факт ({fmt_period(last_period)}) относительно {name}: "
+                         f"показатель {direction}; изменение {'+' if change >= 0 else '−'}{fmt_int(abs(change))} человек "
+                         f"({change / old * 100:+.2f} %).")
     lines.append(
         f"Показатель за {fmt_period(series.index[0])} — {fmt_period(series.index[-1])} "
         f"({len(series)} мес.): от {fmt_int(series.min())} ({fmt_period(low)}) до "
@@ -254,6 +265,21 @@ def make_conclusions(series: pd.Series, model: dict, anomalies: pd.DataFrame,
         lines.append(text)
 
     if not forecast.empty:
+        first_value = float(forecast["forecast"].iloc[0])
+        end_value = float(forecast["forecast"].iloc[-1])
+        delta = end_value - last_value
+        direction = "выше" if delta > 0 else "ниже" if delta < 0 else "равен"
+        trough = forecast["forecast"].idxmin()
+        lines.append(
+            f"Ожидаемая динамика: первый прогнозный месяц — {fmt_int(first_value)} человек; "
+            f"последний — {fmt_int(end_value)} человек. Последний прогноз {direction} последнего факта "
+            f"на {fmt_int(abs(delta))} человек ({delta / last_value * 100:+.2f} %). "
+            f"Это сравнение разных сезонных месяцев, а не оценка долгосрочного тренда. "
+            f"Минимум на горизонте — {fmt_period(trough)}, "
+            f"около {fmt_int(forecast.loc[trough, 'forecast'])} человек.")
+        lines.append("MAPE и RMSE характеризуют историческую проверку и не гарантируют "
+                     "такую же ошибку в будущем. Прогноз условен относительно календаря, "
+                     "доступных лагов курса и допущения о климатической норме будущей погоды.")
         first, last = forecast.index[0], forecast.index[-1]
         peak_row = forecast["forecast"].idxmax()
         lines.append(
